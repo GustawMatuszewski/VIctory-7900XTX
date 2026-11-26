@@ -8676,10 +8676,23 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+///
+/// `VICTORY_COPY_MODE=plain` ([`crate::copystat::mode`]) copies in place
+/// instead; that copy asks whether the range is committed first, since a raw
+/// `memcpy` of a reserved page of the title's faults.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
-        1 => {
+        // A plain copy is one `memcpy`, with no page-state question and none
+        // of the guard's bookkeeping, so it is only made where every page of
+        // the source (and of a title destination) is committed: a title page
+        // the runtime has reserved and not committed faults it (0xc0000005
+        // in `memcpy`, from `Shadow::copy` and the uploads ahead, in every
+        // run of the plain mode before this line). Elsewhere the guarded
+        // copy below runs instead, which stands the missing pages as zeros.
+        1 if crate::texture::committed(src, len)
+            && (!title_dst || crate::texture::committed(dst, len)) =>
+        {
             // SAFETY: timing only: the caller vouches for the source.
             unsafe { std::ptr::copy(src, dst, len) };
             return;

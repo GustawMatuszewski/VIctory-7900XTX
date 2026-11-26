@@ -221,9 +221,24 @@ extern "system" fn create_queue(
     let lane = Lane::new(desc.priority, desc.capacity);
     lanes.lanes.insert(id, lane);
     drop(lanes);
+    // Kept for `Query`, the name copied (a title frees its own).
+    let name_bytes: Box<[u8]> = if desc.name.is_null() {
+        Box::new([0])
+    } else {
+        // SAFETY: a NUL-terminated name from the title.
+        unsafe { CStr::from_ptr(desc.name) }.to_bytes_with_nul().into()
+    };
+    let queue = Queue {
+        id,
+        source_type: desc.source_type,
+        capacity: desc.capacity,
+        priority: desc.priority,
+        name: name_bytes,
+        unknown: desc.unknown,
+    };
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), queue),
     )
 }
 
@@ -512,9 +527,16 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler, and the description the title
+/// created it with (which `Query` reports back).
 struct Queue {
     id: u64,
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    /// Copied: the title's string need not outlive the queue.
+    name: Box<[u8]>,
+    unknown: u64,
 }
 
 impl Drop for Queue {
@@ -935,6 +957,22 @@ impl Lane {
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
         self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+    }
+
+    /// Drops the reads whose tag matches, that have not started running
+    /// (one that has writes title memory already: the console lets it
+    /// finish). Returns how many went.
+    fn cancel(&mut self, mask: u64, value: u64) -> usize {
+        let matched = |read: &Read| read.request.tag & mask == value;
+        let before = self.unsubmitted.len() + self.reads.len();
+        self.unsubmitted.retain(|command| match command {
+            Command::Read(read) => !matched(read),
+            Command::Status(_) => true,
+        });
+        self.reads.retain(|(_, read)| !matched(read));
+        let cancelled = before - (self.unsubmitted.len() + self.reads.len());
+        self.flush();
+        cancelled
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -1364,12 +1402,134 @@ extern "system" fn submit(this: QueueRef) {
     scheduler.work.notify_all();
 }
 
+/// `EnqueueSignal(Fence, Value)`: the 2020 queue's slot 0x28 (`dstorage.h`:
+/// "sets the fence to `Value` once every request enqueued before this call
+/// has completed"). Ours complete by their status entries, and the fence is
+/// the title's own `ID3D12Fence`: signalling it would mean calling its
+/// `Signal` on a worker thread of ours. Nothing here signals it, so a title
+/// that waits on one waits for good; said once, in the log, so that a title
+/// which tells us it waits this way says so.
+extern "system" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64) -> HRESULT {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            queue = id,
+            fence = format_args!("{fence:p}"),
+            value,
+            "dstorage: EnqueueSignal: the fence the title waits on is not signalled"
+        );
+    }
+    S_OK
+}
+
+/// `CancelRequestsWithTag(Mask, Value)`: the 2020 queue's slot 0x38
+/// (`dstorage.h`: "cancels pending requests whose `Tag & Mask` is `Value`").
+/// One that has started running is left to finish, since it writes the
+/// title's memory either way; one that has not is dropped, so the status
+/// entries behind it no longer wait for it.
+extern "system" fn cancel_tag(this: QueueRef, mask: u64, value: u64) -> HRESULT {
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return S_OK;
+    };
+    let mut lanes = scheduler.lock();
+    let cancelled = lanes
+        .lanes
+        .get_mut(&id)
+        .map_or(0, |lane| lane.cancel(mask, value));
+    drop(lanes);
+    scheduler.finished.notify_all();
+    if cancelled > 0 {
+        tracing::info!(
+            queue = id,
+            mask,
+            value,
+            cancelled,
+            "dstorage: requests cancelled by their tag"
+        );
+    }
+    S_OK
+}
+
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
 /// finished. The title calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
+}
+
+/// `GetErrorEvent(OutEvent)`: the 2020 queue's slot 0x48 (`dstorage.h`: the
+/// handle of the event a queue sets once it has an error record). No record
+/// is kept here (a request's failure goes to the status entry after it), so
+/// there is no event to hand out: the title is told so with a null handle
+/// rather than given one that never fires.
+extern "system" fn error_event(_: QueueRef, out: *mut *mut c_void) -> HRESULT {
+    put(out, std::ptr::null_mut())
+}
+
+/// `RetrieveErrorRecord(OutRecord)`: the 2020 queue's slot 0x50
+/// (`DSTORAGE_ERROR_RECORD` opens with the number of failed requests since
+/// the last call, then the first one's, with its `HRESULT`). None are kept
+/// here, for the reason above, so the count is written as 0; a title reads
+/// no further than it.
+extern "system" fn error_record(_: QueueRef, out: *mut u32) -> HRESULT {
+    put(out, 0)
+}
+
+/// A queue's state as `Query` reports it: `DSTORAGE_QUEUE_INFO`, the
+/// description the title created the queue with, then the number of empty
+/// slots and of requests it can still take before it submits itself.
+#[repr(C)]
+struct QueueInfo {
+    desc: QueueDesc,
+    empty_slots: u32,
+    until_auto_submit: u32,
+}
+
+/// `Query(OutInfo)`: the 2020 queue's slot 0x58, from the queue's own state.
+extern "system" fn query(this: QueueRef, out: *mut QueueInfo) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a queue we created and the title still holds.
+    let queue = unsafe { &*this };
+    let (entries, capacity) = scheduler().map_or((0, usize::from(queue.state.capacity)), |s| {
+        let lanes = s.lock();
+        lanes.lanes.get(&queue.state.id).map_or(
+            (0, usize::from(queue.state.capacity)),
+            |lane| (lane.entries(), lane.capacity),
+        )
+    });
+    // SAFETY: the title passes room for its `DSTORAGE_QUEUE_INFO`.
+    unsafe {
+        out.write(QueueInfo {
+            desc: QueueDesc {
+                source_type: queue.state.source_type,
+                capacity: queue.state.capacity,
+                priority: queue.state.priority,
+                name: queue.state.name.as_ptr().cast(),
+                unknown: queue.state.unknown,
+            },
+            empty_slots: capacity.saturating_sub(entries) as u32,
+            until_auto_submit: until_auto_submit(capacity, entries) as u32,
+        })
+    };
+    S_OK
+}
+
+/// Requests a queue can still take before it submits itself: half of it
+/// with `VICTORY_DSTORAGE_HALF`, otherwise when it is full ([`queue`]).
+fn until_auto_submit(capacity: usize, entries: usize) -> usize {
+    let limit = if half_submits() {
+        (capacity / 2).max(1)
+    } else {
+        capacity.saturating_sub(1).max(1)
+    };
+    limit.saturating_sub(entries)
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
@@ -1744,13 +1904,13 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     release::<Queue> as *const (),
     enqueue_request as *const (), // 0x18
     enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
+    enqueue_signal as *const (),  // 0x28 (2020: fence signal)
     submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
+    cancel_tag as *const (),      // 0x38 (2020: cancel by tag)
     close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    error_event as *const (),     // 0x48 (2020: error event)
+    error_record as *const (),    // 0x50 (2020: error record)
+    query as *const (),           // 0x58 (2020: queue info)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1887,6 +2047,75 @@ mod tests {
 
     fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_fence_signal_is_taken_and_not_signalled() {
+        let queue = new_queue(0);
+        let signal: extern "system" fn(*mut c_void, *mut c_void, u64) -> HRESULT = call(queue, 0x28);
+        assert_eq!(signal(queue, std::ptr::null_mut(), 5), S_OK);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn cancel_by_tag_drops_the_reads_that_have_not_started() {
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut cancelled = [0u8; 16];
+        let mut kept = [0u8; 16];
+        let mut cancel = request(0, cancelled.as_mut_ptr().cast(), 16, file, 8, 16);
+        cancel.tag = 7;
+        let mut keep = request(0, kept.as_mut_ptr().cast(), 16, file, 8, 16);
+        keep.tag = 0;
+        enqueue(queue, &cancel);
+        enqueue(queue, &keep);
+        enqueue_status(queue, array, 0);
+        let by_tag: extern "system" fn(*mut c_void, u64, u64) -> HRESULT = call(queue, 0x38);
+        assert_eq!(by_tag(queue, !0, 7), S_OK);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(cancelled, [0; 16], "the cancelled read wrote nothing");
+        assert_eq!(kept, pattern(64)[8..24]);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn queue_info_reports_the_description_and_the_empty_slots() {
+        let queue = new_queue(0);
+        let mut info = QueueInfo {
+            desc: QueueDesc {
+                source_type: 0,
+                capacity: 0,
+                priority: 0,
+                name: std::ptr::null(),
+                unknown: 0,
+            },
+            empty_slots: 0,
+            until_auto_submit: 0,
+        };
+        let query: extern "system" fn(*mut c_void, *mut QueueInfo) -> HRESULT = call(queue, 0x58);
+        assert_eq!(query(queue, &mut info), S_OK);
+        assert_eq!(info.desc.capacity, 0x80);
+        assert_eq!(info.desc.unknown, 1);
+        assert_eq!(info.empty_slots, 0x80);
+        assert_eq!(info.until_auto_submit, 0x7f, "one slot stays free");
+        // SAFETY: the queue copied the name it was created with.
+        assert_eq!(unsafe { CStr::from_ptr(info.desc.name) }.to_bytes(), b"test");
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn the_error_slots_say_there_are_none() {
+        let queue = new_queue(0);
+        let event: extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT = call(queue, 0x48);
+        let mut handle = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        assert_eq!(event(queue, &mut handle), S_OK);
+        assert!(handle.is_null(), "no event, and the title is told so");
+        let record: extern "system" fn(*mut c_void, *mut u32) -> HRESULT = call(queue, 0x50);
+        let mut failures = 1;
+        assert_eq!(record(queue, &mut failures), S_OK);
+        assert_eq!(failures, 0);
+        void(queue, 0x40);
     }
 
     #[test]
