@@ -8683,13 +8683,26 @@ impl Batch {
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
-        // A plain copy is one `memcpy`, with no page-state question and none
-        // of the guard's bookkeeping, so it is only made where every page of
-        // the source (and of a title destination) is committed: a title page
-        // the runtime has reserved and not committed faults it (0xc0000005
-        // in `memcpy`, from `Shadow::copy` and the uploads ahead, in every
-        // run of the plain mode before this line). Elsewhere the guarded
-        // copy below runs instead, which stands the missing pages as zeros.
+        // A plain copy is one `rep movsb` when the guarded copier is on: its
+        // fault handler takes a page that is not there and the copy carries
+        // on, so no page-state question is needed. Asking first cost 12,000
+        // kernel calls for a 50 MB copy in the title's pools (623 ms of a
+        // world frame, run 92) and 80 MB/s where the same bytes moved at
+        // memory speed.
+        1 if crate::safecopy::on() => {
+            // SAFETY: the destination is ours and mapped; the guarded copier
+            // reports a source page that is not there instead of faulting.
+            unsafe { crate::safecopy::copy(dst, src, len) };
+            return;
+        }
+        // Without the guarded copier a plain copy is one `memcpy`, with no
+        // page-state question and none of the guard's bookkeeping, so it is
+        // only made where every page of the source (and of a title
+        // destination) is committed: a title page the runtime has reserved
+        // and not committed faults it (0xc0000005 in `memcpy`, from
+        // `Shadow::copy` and the uploads ahead, in every run of the plain
+        // mode before this line). Elsewhere the guarded copy below runs
+        // instead, which stands the missing pages as zeros.
         1 if crate::texture::committed(src, len)
             && (!title_dst || crate::texture::committed(dst, len)) =>
         {
