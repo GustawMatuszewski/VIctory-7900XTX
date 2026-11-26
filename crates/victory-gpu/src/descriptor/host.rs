@@ -232,6 +232,94 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// A capped heap's views of the title's slots past `count`, for fresh
+    /// tables to copy from ([`HostHeap::copy_overflow`]).
+    overflow: Option<Overflow>,
+}
+
+/// Whether a capped heap keeps views of the title's slots past its own
+/// (`VICTORY_OVERFLOW_VIEWS`, on unless `0`); else fresh tables make every
+/// view each time, as before.
+fn overflow_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| overflow_views_from(std::env::var_os("VICTORY_OVERFLOW_VIEWS").as_deref()))
+}
+
+/// [`overflow_views`] for a value of the switch.
+fn overflow_views_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Views of the title's slots past a capped heap's title slots, in a
+/// CPU-only heap (not under the host's limit on shader-visible ones), one
+/// per title slot: made from the title's record where a fresh table uses
+/// the slot, and again only when the slot's record changes, as title slots
+/// are made when the title writes them. Fresh tables copy them. Each keeps
+/// what its view needs alive, as a title slot does.
+struct Overflow {
+    /// Held for its slots: only their CPU handles are used.
+    _heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    step: u32,
+    /// The slots, [`SHARD`] to a lock: lists recording at once take
+    /// different ones.
+    shards: Vec<Mutex<Vec<Over>>>,
+    /// Where the raw twins of the overflow slots start (a second run of
+    /// `len` slots, as [`HostHeap::raw`] is a second run of its own).
+    twin: u32,
+    len: u32,
+}
+
+/// Overflow slots per lock.
+const SHARD: u32 = 1024;
+
+/// An overflow slot: the record it was made from ([`Over::NULL`] for a
+/// null view, 0 for none made), what it keeps alive and its write mark.
+#[derive(Clone, Default)]
+struct Over {
+    key: u64,
+    kept: Kept,
+}
+
+impl Over {
+    const NULL: u64 = u64::MAX;
+}
+
+impl Overflow {
+    fn new(device: &ID3D12Device, len: u32, step: u32) -> Option<Self> {
+        // SAFETY: plain heap creation.
+        let made = unsafe {
+            device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2 * len,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        };
+        let heap = match made {
+            Ok(heap) => heap,
+            Err(e) => {
+                tracing::warn!(error = %e, len, "no overflow view heap: fresh tables make their views each time");
+                return None;
+            }
+        };
+        tracing::info!(
+            slots = len,
+            descriptor_bytes = step,
+            mb = f64::from(2 * len) * f64::from(step) / 1e6,
+            "overflow view heap (CPU memory) for the title's slots past the capped heap's (VICTORY_OVERFLOW_VIEWS)"
+        );
+        // SAFETY: a live heap.
+        let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let shards = (0..len.div_ceil(SHARD))
+            .map(|s| Mutex::new(vec![Over::default(); SHARD.min(len - s * SHARD) as usize]))
+            .collect();
+        Some(Overflow { _heap: heap, cpu, step, twin: len, len, shards })
+    }
+
+    fn cpu(&self, at: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + at as usize * self.step as usize }
+    }
 }
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
@@ -1628,6 +1716,8 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
+        // The title's slot count, before the host's cap may leave fewer.
+        let asked = count;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
@@ -1705,6 +1795,11 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap");
+        // The title's slots past the host's, in a CPU-only heap, for fresh
+        // tables to copy from ([`HostHeap::copy_overflow`]).
+        let overflow = (!sampler && asked > count && overflow_views())
+            .then(|| Overflow::new(&host.device, asked - count, step))
+            .flatten();
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -1772,6 +1867,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            overflow,
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2789,6 +2885,137 @@ impl HostHeap {
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
         }
+    }
+
+    /// Makes dynamic slots `first..first + n` what the title's table at
+    /// `table`, its slots `index..index + n` past this heap's title slots,
+    /// holds: overflow slots whose record changed since they were made are
+    /// made again, then all `n` are copied in one go, and each dynamic slot
+    /// keeps, twins and marks as [`HostHeap::make_at`] would. Views of
+    /// textures the title placed itself whose host copy the slot does not
+    /// hold are made again, as [`HostHeap::mirror`] would for a title slot;
+    /// views the host could not make are made again at the next use.
+    /// Returns how many views it made, and the table's views (for the
+    /// caller's uses); None without an overflow heap or past its end (the
+    /// caller makes them one by one). Locks are taken once per table: the
+    /// overflow shards the table spans, then the kept resources'.
+    /// Constant buffer views are copied too, but the caller makes their
+    /// slots again (their bytes are copied for each draw).
+    pub(crate) fn copy_overflow(&self, first: u32, index: u32, n: u32, table: u64) -> Option<(u32, Vec<Option<View>>)> {
+        let o = self.overflow.as_ref()?;
+        let from = index.checked_sub(self.count)?;
+        if n == 0
+            || first < self.count
+            || u64::from(from) + u64::from(n) > u64::from(o.len)
+            || first.checked_add(n).is_none_or(|end| end > self.count + self.dynamic)
+        {
+            return None;
+        }
+        // The table's records, and their views in one look-up.
+        let records: Vec<[u32; 3]> = (0..n)
+            // SAFETY: descriptor slots in title memory.
+            .map(|k| unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() })
+            .collect();
+        let views = super::views_of(&records);
+        // The shards the table spans, locked in order: what is made there
+        // and copied from stays as it is meanwhile.
+        let (s0, s1) = (from / SHARD, (from + n - 1) / SHARD);
+        let mut shards: Vec<_> = (s0..=s1)
+            .map(|s| o.shards[s as usize].lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let (mut made, mut retired) = (0, Vec::new());
+        let mut kepts: Vec<Kept> = Vec::with_capacity(n as usize);
+        for (k, (view, &[_, i, generation])) in views.iter().zip(&records).enumerate() {
+            let at = from + k as u32;
+            let slot = &mut shards[(at / SHARD - s0) as usize][(at % SHARD) as usize];
+            // Generations start at 1, so a made view's key is never 0.
+            let key = match view {
+                Some(_) => u64::from(generation) << 32 | u64::from(i),
+                None => Over::NULL,
+            };
+            // A placed texture's slot is made again if its host copy
+            // changed under the same record: the copy the slot holds is
+            // not the memory's host texture (or a plane of its twin) any
+            // more, as `mirror` finds for a title slot.
+            let stale = slot.key != key
+                || view.as_ref().is_some_and(|view| {
+                    let held = slot.kept.as_ref().map(|r| windows::core::Interface::as_raw(r));
+                    is_placed_texture(view) && held.is_none_or(|held| placed_texture_moved(view, held))
+                });
+            if stale {
+                let (kept, failed) = match view {
+                    Some(view) => {
+                        let made_kept = make_twinned(view, o.cpu(at), Some(o.cpu(o.twin + at)));
+                        let failed = made_kept.is_none();
+                        if failed {
+                            null_for(view, o.cpu(at));
+                            null_buffer_view(o.cpu(o.twin + at));
+                        }
+                        (made_kept.flatten(), failed)
+                    }
+                    None => {
+                        null_view(o.cpu(at));
+                        null_buffer_view(o.cpu(o.twin + at));
+                        (None, false)
+                    }
+                };
+                // A view the host could not make is tried again at the
+                // next use.
+                let key = if failed { 0 } else { key };
+                // What the old view kept goes once the work in flight has
+                // run, as for a title slot ([`HostHeap::keep`]).
+                if let Some(old) = std::mem::replace(slot, Over { key, kept: kept.clone() }).kept {
+                    retired.push(old);
+                }
+                made += 1;
+            }
+            kepts.push(slot.kept.clone());
+        }
+        if let Some(host) = host() {
+            // SAFETY: `n` slots inside both heaps; the source is CPU-only.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    n,
+                    self.cpu(first),
+                    o.cpu(from),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                )
+            };
+        }
+        drop(shards);
+        for old in retired {
+            crate::host::retire_resource(old);
+        }
+        for (k, view) in views.iter().enumerate() {
+            let index = first + k as u32;
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            // The slot's twin: made with the view (in the overflow heap's
+            // second run), or null again ([`HostHeap::make_at`] does both).
+            if view.as_ref().is_some_and(twinned) {
+                if let Some(shown) = self.twins.get(index as usize)
+                    && let Some(host) = host()
+                {
+                    // SAFETY: a slot of our heap, and one of the overflow
+                    // heap's; the source is CPU-only.
+                    unsafe {
+                        host.device.CopyDescriptorsSimple(
+                            1,
+                            self.cpu(self.raw + index),
+                            o.cpu(o.twin + from + k as u32),
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        )
+                    };
+                    shown.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                self.clear_twin(index);
+            }
+            self.keep(index, kepts[k].clone());
+        }
+        Some((made, views))
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -4913,6 +5140,33 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// Whether `view` is a view of a texture the title placed in memory itself.
+fn is_placed_texture(view: &View) -> bool {
+    matches!(view, View::Placed(_, resource, _) if resource[0] != 1)
+}
+
+/// Whether `view` is a view of a texture the title placed in memory itself
+/// whose host texture (or a plane of its twin) is no longer `held`, the
+/// resource a slot made from it keeps: a later unordered or renderable view
+/// upgraded the memory's host texture.
+fn placed_texture_moved(view: &View, held: *mut std::ffi::c_void) -> bool {
+    use windows::core::Interface;
+    is_placed_texture(view)
+        && placed_texture(view).is_some_and(|placed| {
+            let View::Shader(r, _) = placed else {
+                return false;
+            };
+            let moved_of = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| {
+                Interface::as_raw(texture) == held
+            };
+            !crate::resource::host_copy(r as crate::object::This).is_some_and(|copy| moved_of(&copy.texture))
+                && crate::resource::twin(r as crate::object::This).is_none_or(|twin| {
+                    !moved_of(&twin.colour.texture)
+                        && twin.plane.as_ref().is_none_or(|plane| !moved_of(&plane.texture))
+                })
+        })
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -5084,6 +5338,13 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Overflow views are off with `VICTORY_OVERFLOW_VIEWS=0`, on otherwise.
+    #[test]
+    fn overflow_views_are_on_unless_switched_off() {
+        let on = |v: Option<&str>| overflow_views_from(v.map(std::ffi::OsStr::new));
+        assert!(on(None) && on(Some("1")) && !on(Some("0")));
+    }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in

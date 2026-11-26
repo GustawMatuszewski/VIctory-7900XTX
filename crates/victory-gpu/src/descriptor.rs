@@ -1531,6 +1531,29 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The views of `records` (each a descriptor's first three dwords: tag,
+/// entry, generation), under one look-up.
+pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
+    let views = views_read();
+    records
+        .iter()
+        .map(|&[tag, i, generation]| {
+            if tag != VIEW_TAG {
+                return None;
+            }
+            match generation >> KIND_SHIFT {
+                0 => {
+                    let (view, current) = views.list.get(i as usize)?;
+                    (*current == generation).then(|| view.clone())
+                }
+                CONSTANT => Some(constant_of(i, generation)),
+                PLACED => views.placed_of(i, generation),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.

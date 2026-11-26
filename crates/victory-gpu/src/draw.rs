@@ -3547,7 +3547,14 @@ impl State {
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let title = heap.index(table);
+            let title_first = title.filter(|first| first + n <= host.count());
+            // Tables past the host's title slots: their views copied from
+            // the overflow heap ([`HostHeap::copy_overflow`]), made one by
+            // one otherwise. None where the table lies within them.
+            let copied = title
+                .and_then(|index| host.copy_overflow(first, index, n, table))
+                .map(|(_, views)| views);
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -3609,7 +3616,14 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                // The views the overflow copy looked up, else each looked
+                // up (by index: an entry the list's own table made skips
+                // to the next without taking one).
+                let view = match &copied {
+                    Some(views) => views[k as usize].clone(),
+                    None => crate::descriptor::view(table + u64::from(k) * 32),
+                };
+                match view {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
@@ -3634,7 +3648,10 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        // Made in the overflow copy; made here otherwise.
+                        if copied.is_none() {
+                            host.make_at(index, &view);
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -3656,7 +3673,10 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        // Nulled in the overflow copy; made here otherwise.
+                        if copied.is_none() {
+                            host.make_null(index);
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
